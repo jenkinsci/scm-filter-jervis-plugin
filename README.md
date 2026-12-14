@@ -35,7 +35,9 @@ For Tags:
 For Branches:
 
 - It will filter for the branch name.
-- It will filter for pull requests destined for the branch name.
+- It will filter for pull requests destined for the branch name (for GitHub
+  stacked pull requests, the stack's base branch is used when available,
+  falling back to the pull request's target branch otherwise).
 
 ### Example YAML
 

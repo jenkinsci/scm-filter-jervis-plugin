@@ -40,7 +40,6 @@ import jenkins.scm.api.trait.SCMHeadPrefilter
 import jenkins.scm.api.trait.SCMSourceContext
 import jenkins.scm.api.trait.SCMSourceTrait
 import jenkins.scm.api.trait.SCMSourceTraitDescriptor
-import jenkins.scm.api.trait.SCMSourceTraitDescriptor
 import jenkins.scm.impl.trait.Selection
 import org.apache.commons.lang3.StringUtils
 import org.jenkinsci.Symbol
@@ -89,6 +88,11 @@ public class JervisFilterTrait extends SCMSourceTrait {
         |        <% yamlFiles.eachWithIndex { yamlFileName, index -> %>jervisYaml${index}:object(expression: "${git_ref}:${yamlFileName}") {
         |            ...file
         |        }
+        |<% } %><% if(pr_number) { %>        pullRequest(number: ${pr_number}) {
+        |            stack {
+        |                baseRefName
+        |            }
+        |        }
         |<% } %>
         |    }
         |}
@@ -103,16 +107,45 @@ public class JervisFilterTrait extends SCMSourceTrait {
     private final String yamlFileName
 
     /**
-      Get .jervis.yml file from GitHub retrying with a random delay if GitHub
-      request fails.
+      Determine whether a GraphQL error entry is a non-retryable error specific
+      to querying <tt>pullRequest.stack</tt> (for example, on older GitHub
+      Enterprise Server instances where <tt>PullRequest.stack</tt> is not in
+      the GraphQL schema, or when <tt>pullRequest</tt> lookup fails with
+      <tt>NOT_FOUND</tt>/<tt>FORBIDDEN</tt>).
+      */
+    private static boolean isNonRetryableStackError(def error) {
+        if(!(error instanceof Map)) {
+            return false
+        }
+        Map err = (Map) error
+        if(err?.extensions?.code == 'undefinedField' && err?.extensions?.fieldName == 'stack') {
+            return true
+        }
+        String message = err?.message?.toString() ?: ''
+        if(message.contains("Field 'stack' doesn't exist")) {
+            return true
+        }
+        List path = (err?.path instanceof List) ? (List) err.path : []
+        String type = err?.type?.toString() ?: ''
+        if(('pullRequest' in path || 'stack' in path) && type in ['FIELD_NOT_FOUND', 'NOT_FOUND', 'FORBIDDEN', 'INSUFFICIENT_SCOPES']) {
+            return true
+        }
+        return false
+    }
 
-      @param options Instead of parameters you pass parameters by name. [client, query, yamlFiles, log_trace_id]
-      @return A response from GitHub with .jervis.yml with keys [yamlFile, yamlText].  Key-values can be Strings, empty string or null.
+    /**
+      Get .jervis.yml file from GitHub retrying with a random delay if GitHub
+      request fails.  For pull requests, also extracts the pull request stack's
+      base branch (<tt>stackBaseRef</tt>) if the PR belongs to a stack.
+
+      @param options Instead of parameters you pass parameters by name. [client, query, fallbackQuery, yamlFiles, log_trace_id]
+      @return A response from GitHub with .jervis.yml with keys [yamlFile, yamlText, stackBaseRef].  Key-values can be Strings, empty string or null.
       */
     private Map getYamlWithRetry(Map options) throws Exception {
         // method options
         GitHubGraphQL github = options.client
         String query = options.query
+        String fallbackQuery = options.fallbackQuery
         List yamlFiles = options.yamlFiles
         String log_trace_id = options.log_trace_id
 
@@ -125,6 +158,7 @@ public class JervisFilterTrait extends SCMSourceTrait {
         List errors = []
         String yamlText = ''
         String yamlFile = ''
+        String stackBaseRef = ''
         Integer retryCount = 0
         Map response = [:]
         while({->
@@ -153,12 +187,28 @@ public class JervisFilterTrait extends SCMSourceTrait {
 
             // look for GQL errors
             if('errors' in response.keySet()) {
-                errors = response.errors
-                // random delay for sleep
-                sleep(ThreadLocalRandom.current().nextLong(minInterval, maxInterval))
-                retryCount++
-                // retry while loop
-                return true
+                if(response.errors instanceof List && response.errors && response.errors.every { JervisFilterTrait.isNonRetryableStackError(it) }) {
+                    if(response?.data?.repository instanceof Map) {
+                        LOGGER.fine("(trace-${log_trace_id}) Ignoring pullRequest stack GraphQL error and falling back to PR target branch: ${objToJson(errors: response.errors)}")
+                    } else if(fallbackQuery) {
+                        LOGGER.fine("(trace-${log_trace_id}) GitHub GraphQL API does not support PullRequest.stack; retrying without stack query.")
+                        query = fallbackQuery
+                        fallbackQuery = null
+                        return true
+                    } else {
+                        errors = response.errors
+                        sleep(ThreadLocalRandom.current().nextLong(minInterval, maxInterval))
+                        retryCount++
+                        return true
+                    }
+                } else {
+                    errors = response.errors
+                    // random delay for sleep
+                    sleep(ThreadLocalRandom.current().nextLong(minInterval, maxInterval))
+                    retryCount++
+                    // retry while loop
+                    return true
+                }
             }
 
             // get data from response
@@ -173,13 +223,14 @@ public class JervisFilterTrait extends SCMSourceTrait {
                         yamlFile = yamlFiles[i]
                     }
                 }
+                stackBaseRef = (repoData?.pullRequest?.stack?.baseRefName?.toString()?.trim()) ?: ''
             }
             // exit the do-while loop
             return false
         }()) continue
 
         // return Map
-        [yamlFile: yamlFile, yamlText: yamlText]
+        [yamlFile: yamlFile, yamlText: yamlText, stackBaseRef: stackBaseRef]
     }
 
     /**
@@ -227,6 +278,15 @@ public class JervisFilterTrait extends SCMSourceTrait {
         return (filter_type == 'only')? !matches : matches
     }
 
+    protected GitHubGraphQL createGitHubGraphQL(GitHubSCMSource source) {
+        GitHubGraphQL github = new GitHubGraphQL()
+        // set credentials for GraphQL API interaction
+        github.credential = new GraphQLTokenCredential(source.owner, source.credentialsId)
+        // get GitHub GraphQL API endpoint
+        github.gh_api = ((source.apiUri ?: source.GITHUB_URL) -~ '(/v3)?/?$') + '/graphql'
+        return github
+    }
+
     @Override
     protected void decorateContext(SCMSourceContext<?, ?> context) {
         context.withPrefilter(new SCMHeadPrefilter() {
@@ -243,11 +303,7 @@ public class JervisFilterTrait extends SCMSourceTrait {
                     // Unique trace ID so that associated log messages can be
                     // followed in Jenkins debug logs
                     String log_trace_id = sha256Sum(log_trace_timestamp + source.repoOwner + source.repository + trace_target)
-                    def github = new GitHubGraphQL()
-                    // set credentials for GraphQL API interaction
-                    github.credential = new GraphQLTokenCredential(source.owner, source.credentialsId)
-                    // get GitHub GraphQL API endpoint
-                    github.gh_api = ((source.apiUri ?: source.GITHUB_URL) -~ '(/v3)?/?$') + '/graphql'
+                    GitHubGraphQL github = createGitHubGraphQL((GitHubSCMSource) source)
                     List yamlFiles = []
                     if(yamlFileName.contains(',')) {
                         yamlFiles = yamlFileName.tokenize(',')*.trim()
@@ -259,12 +315,16 @@ public class JervisFilterTrait extends SCMSourceTrait {
                     Map binding = [
                         owner: source.repoOwner,
                         repository: source.repository,
-                        yamlFiles: yamlFiles
+                        yamlFiles: yamlFiles,
+                        pr_number: null
                     ]
                     String target_ref = ''
                     if(head instanceof ChangeRequestSCMHead) {
                         // pull request
                         binding['git_ref'] = "refs/pull/${head.id}/head"
+                        if(head.id ==~ /\d+/) {
+                            binding['pr_number'] = head.id
+                        }
                         target_ref = head.target.name
                         LOGGER.fine("(trace-${log_trace_id}) Scanning pull request ${head.name}.")
                     }
@@ -282,12 +342,17 @@ public class JervisFilterTrait extends SCMSourceTrait {
                     }
 
                     String graphql_query = getScriptFromTemplate(graphql_expr_template, binding)
+                    String fallback_query = binding['pr_number'] ? getScriptFromTemplate(graphql_expr_template, binding + [pr_number: null]) : null
                     LOGGER.finer("(trace-${log_trace_id}) GraphQL query for target ref ${target_ref}:\n${graphql_query}")
                     // try to get all requested yaml files from the comma
                     // separated paths provided by the admin configuration
-                    Map response = getYamlWithRetry(client: github, query: graphql_query, yamlFiles: yamlFiles, log_trace_id: log_trace_id)
+                    Map response = getYamlWithRetry(client: github, query: graphql_query, fallbackQuery: fallback_query, yamlFiles: yamlFiles, log_trace_id: log_trace_id)
                     String yamlFile = response.yamlFile ?: ''
                     String yamlText = response.yamlText ?: ''
+                    if(head instanceof ChangeRequestSCMHead && response.stackBaseRef) {
+                        LOGGER.fine("(trace-${log_trace_id}) Pull request ${head.name} belongs to a stack targeting ${response.stackBaseRef} (PR base: ${target_ref}); using stack base for branch filtering.")
+                        target_ref = response.stackBaseRef
+                    }
 
                     if(!yamlText) {
                         // could not find YAML or file was empty so should not build
